@@ -1,0 +1,7 @@
+2026-04-15 22:09:47 | INFO | trading_bot | trade_ticket {"order_type": "MARKET", "quantity": "0.002", "side": "BUY", "symbol": "BTCUSDT"}
+2026-04-15 22:09:47 | INFO | trading_bot | binance_request verb=POST route=/fapi/v1/order/test fields={"newOrderRespType": "RESULT", "quantity": "0.002", "recvWindow": 5000, "side": "BUY", "symbol": "BTCUSDT", "timestamp": 1776271187960, "type": "MARKET"}
+2026-04-15 22:09:48 | INFO | trading_bot | binance_response verb=POST route=/fapi/v1/order/test status=400 body={"code":-1021,"msg":"Timestamp for this request was 1000ms ahead of the server's time."}
+2026-04-15 22:09:48 | INFO | trading_bot | clock_sync skew_ms=-20345
+2026-04-15 22:09:48 | INFO | trading_bot | binance_request verb=POST route=/fapi/v1/order/test fields={"newOrderRespType": "RESULT", "quantity": "0.002", "recvWindow": 5000, "side": "BUY", "symbol": "BTCUSDT", "timestamp": 1776271168269, "type": "MARKET"}
+2026-04-15 22:09:48 | INFO | trading_bot | binance_response verb=POST route=/fapi/v1/order/test status=200 body={"orderId":0,"symbol":"","status":"","clientOrderId":"","price":"","origQty":"","executedQty":"","cumQuote":"","timeInForce":"","type":"","reduceOnly":false,"closePosition":false,"side":"","stopPrice":"","priceProtect":false,"origType":"","updateTime":0}
+2026-04-15 22:09:48 | INFO | trading_bot | trade_receipt {"avgPrice": "N/A", "executedQty": "0", "orderId": "N/A", "status": "TEST_ACCEPTED"}
