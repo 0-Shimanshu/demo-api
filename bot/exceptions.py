@@ -1,24 +1,24 @@
-"""Custom exceptions for the trading bot."""
+"""Project-specific exceptions."""
 
 
-class BinanceBotError(Exception):
-    """Base exception for trading bot failures."""
+class TradingBotError(Exception):
+    """Base error for the app."""
 
 
-class ValidationError(BinanceBotError):
-    """Raised when CLI input is invalid."""
+class ValidationError(TradingBotError):
+    """Bad user input."""
 
 
-class ConfigurationError(BinanceBotError):
-    """Raised when required runtime configuration is missing."""
+class ConfigurationError(TradingBotError):
+    """Missing runtime settings."""
 
 
-class NetworkError(BinanceBotError):
-    """Raised when the Binance API cannot be reached."""
+class NetworkError(TradingBotError):
+    """Binance could not be reached."""
 
 
-class BinanceAPIError(BinanceBotError):
-    """Raised when Binance returns an API error."""
+class BinanceAPIError(TradingBotError):
+    """Binance answered with an API error."""
 
     def __init__(self, message: str, *, status_code: int | None = None, code: int | None = None) -> None:
         super().__init__(message)

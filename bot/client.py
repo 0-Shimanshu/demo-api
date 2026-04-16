@@ -1,8 +1,7 @@
-"""Small Binance USD-M Futures REST wrapper."""
+"""Thin Binance USD-M Futures client."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import hashlib
 import hmac
 import json
@@ -16,15 +15,8 @@ import requests
 from .exceptions import BinanceAPIError, NetworkError
 
 
-@dataclass(slots=True)
-class CallLog:
-    verb: str
-    route: str
-    fields: dict[str, Any]
-
-
-class FuturesRestClient:
-    """Light wrapper around the Binance Futures REST API."""
+class BinanceFuturesGateway:
+    """Enough REST functionality for this assignment."""
 
     def __init__(
         self,
@@ -42,127 +34,128 @@ class FuturesRestClient:
         self.timeout = timeout
         self.recv_window = recv_window
         self.logger = logger or logging.getLogger("trading_bot.client")
-        self.clock_skew_ms = 0
+        self.time_delta_ms = 0
 
         self.session = requests.Session()
         self.session.headers.update({"X-MBX-APIKEY": self.api_key})
 
-    def submit_order(self, fields: dict[str, Any]) -> dict[str, Any]:
-        return self._request("POST", "/fapi/v1/order", fields=fields, signed=True)
+    def place_order(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request("POST", "/fapi/v1/order", payload=payload, signed=True)
 
-    def dry_check_order(self, fields: dict[str, Any]) -> dict[str, Any]:
-        return self._request("POST", "/fapi/v1/order/test", fields=fields, signed=True)
+    def test_order(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.request("POST", "/fapi/v1/order/test", payload=payload, signed=True)
 
-    def fetch_order(self, symbol: str, order_id: int) -> dict[str, Any]:
-        return self._request(
+    def get_order(self, symbol: str, order_id: int) -> dict[str, Any]:
+        return self.request(
             "GET",
             "/fapi/v1/order",
-            fields={"symbol": symbol, "orderId": order_id},
+            payload={"symbol": symbol, "orderId": order_id},
             signed=True,
         )
 
-    def fetch_exchange_info(self) -> dict[str, Any]:
-        return self._request("GET", "/fapi/v1/exchangeInfo")
-
-    def fetch_price(self, symbol: str) -> dict[str, Any]:
-        return self._request("GET", "/fapi/v1/ticker/price", fields={"symbol": symbol})
-
-    def fetch_server_time(self) -> dict[str, Any]:
-        return self._request("GET", "/fapi/v1/time")
-
-    def _request(
+    def request(
         self,
-        verb: str,
-        route: str,
+        method: str,
+        path: str,
         *,
-        fields: dict[str, Any] | None = None,
+        payload: dict[str, Any] | None = None,
         signed: bool = False,
-        retried: bool = False,
     ) -> dict[str, Any]:
-        outgoing = dict(fields or {})
+        attempt = 0
+        while True:
+            data = dict(payload or {})
+            if signed:
+                data["timestamp"] = int(time() * 1000) + self.time_delta_ms
+                data["recvWindow"] = self.recv_window
+                data["signature"] = self._sign(data)
 
-        if signed:
-            outgoing["timestamp"] = int(time() * 1000) + self.clock_skew_ms
-            outgoing["recvWindow"] = self.recv_window
-            outgoing["signature"] = self._sign(outgoing)
+            response = self._send_once(method, path, data)
+            body = self._json_body(response)
 
-        call = CallLog(verb=verb.upper(), route=route, fields=outgoing)
-        self._log_request(call)
+            if response.ok:
+                return body
 
-        url = f"{self.base_url}{route}"
+            if signed and body.get("code") == -1021 and attempt == 0:
+                self._refresh_time_delta()
+                attempt += 1
+                continue
+
+            raise BinanceAPIError(
+                body.get("msg", "Binance API request failed."),
+                status_code=response.status_code,
+                code=body.get("code"),
+            )
+
+    def _send_once(self, method: str, path: str, payload: dict[str, Any]) -> requests.Response:
+        method = method.upper()
+        url = f"{self.base_url}{path}"
+        self._log_request(method, path, payload)
+
         try:
-            reply = self.session.request(
-                method=call.verb,
+            response = self.session.request(
+                method=method,
                 url=url,
-                params=outgoing if call.verb == "GET" else None,
-                data=outgoing if call.verb != "GET" else None,
+                params=payload if method == "GET" else None,
+                data=payload if method != "GET" else None,
                 timeout=self.timeout,
             )
         except requests.RequestException as exc:
-            self.logger.exception("Request to Binance failed before a response was received.")
+            self.logger.exception("Binance request did not complete.")
             raise NetworkError(f"Network error while calling Binance: {exc}") from exc
 
-        self._log_response(call, reply)
-        body = self._read_json(reply)
+        self._log_response(method, path, response)
+        return response
 
-        if reply.ok:
-            return body
-
-        if signed and not retried and body.get("code") == -1021:
-            self._sync_clock()
-            return self._request(verb, route, fields=fields, signed=signed, retried=True)
-
-        raise BinanceAPIError(
-            body.get("msg", "Binance API request failed."),
-            status_code=reply.status_code,
-            code=body.get("code"),
-        )
-
-    def _read_json(self, reply: requests.Response) -> dict[str, Any]:
+    def _json_body(self, response: requests.Response) -> dict[str, Any]:
         try:
-            data = reply.json()
+            data = response.json()
         except json.JSONDecodeError as exc:
             raise BinanceAPIError(
-                f"Binance returned a non-JSON response: {reply.text}",
-                status_code=reply.status_code,
+                f"Binance returned a non-JSON response: {response.text}",
+                status_code=response.status_code,
             ) from exc
 
         if isinstance(data, dict):
             return data
         return {"data": data}
 
-    def _sign(self, fields: dict[str, Any]) -> str:
-        message = urlencode(fields, doseq=True)
+    def _sign(self, payload: dict[str, Any]) -> str:
+        query = urlencode(payload, doseq=True)
         return hmac.new(
             self.api_secret.encode("utf-8"),
-            message.encode("utf-8"),
+            query.encode("utf-8"),
             hashlib.sha256,
         ).hexdigest()
 
-    def _sync_clock(self) -> None:
-        response = self.session.get(f"{self.base_url}/fapi/v1/time", timeout=self.timeout)
-        response.raise_for_status()
-        server_time = int(response.json()["serverTime"])
-        self.clock_skew_ms = server_time - int(time() * 1000)
-        self.logger.info("clock_sync skew_ms=%s", self.clock_skew_ms)
+    def _refresh_time_delta(self) -> None:
+        try:
+            response = self.session.get(f"{self.base_url}/fapi/v1/time", timeout=self.timeout)
+            response.raise_for_status()
+        except requests.RequestException as exc:
+            self.logger.exception("Could not sync local clock with Binance.")
+            raise NetworkError(f"Could not sync Binance server time: {exc}") from exc
 
-    def _log_request(self, call: CallLog) -> None:
-        safe_fields = {name: value for name, value in call.fields.items() if name != "signature"}
+        server_time = int(response.json()["serverTime"])
+        self.time_delta_ms = server_time - int(time() * 1000)
+        self.logger.info("time_sync delta_ms=%s", self.time_delta_ms)
+
+    def _log_request(self, method: str, path: str, payload: dict[str, Any]) -> None:
+        safe_payload = {key: value for key, value in payload.items() if key != "signature"}
         self.logger.info(
-            "binance_request verb=%s route=%s fields=%s",
-            call.verb,
-            call.route,
-            json.dumps(safe_fields, sort_keys=True, default=str),
+            "request method=%s path=%s payload=%s",
+            method,
+            path,
+            json.dumps(safe_payload, sort_keys=True, default=str),
         )
 
-    def _log_response(self, call: CallLog, reply: requests.Response) -> None:
-        text = reply.text
-        if len(text) > 1000:
-            text = f"{text[:1000]}...<truncated>"
+    def _log_response(self, method: str, path: str, response: requests.Response) -> None:
+        body = response.text
+        if len(body) > 1000:
+            body = f"{body[:1000]}...<truncated>"
         self.logger.info(
-            "binance_response verb=%s route=%s status=%s body=%s",
-            call.verb,
-            call.route,
-            reply.status_code,
-            text,
+            "response method=%s path=%s status=%s body=%s",
+            method,
+            path,
+            response.status_code,
+            body,
         )

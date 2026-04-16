@@ -1,4 +1,4 @@
-"""Command line entry point."""
+"""CLI entry point."""
 
 from __future__ import annotations
 
@@ -7,76 +7,62 @@ import json
 import os
 import sys
 
-from bot.client import FuturesRestClient
+from bot.client import BinanceFuturesGateway
 from bot.exceptions import BinanceAPIError, ConfigurationError, NetworkError, ValidationError
-from bot.logging_config import configure_logging
-from bot.orders import TradeTicket, build_receipt, place_trade
-from bot.validators import clean_order_type, clean_side, clean_symbol, pick_limit_price, read_positive_decimal
+from bot.logging_config import setup_logger
+from bot.orders import OrderDraft, format_exchange_reply, submit_order
+from bot.validators import parse_order_type, parse_positive_number, parse_price, parse_side, parse_symbol
 
 
-def make_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        description="Place MARKET or LIMIT orders on Binance Futures Testnet (USD-M)."
-    )
-    parser.add_argument("--symbol", required=True, help="Trading pair, e.g. BTCUSDT")
+def build_cli() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Place MARKET or LIMIT orders on Binance Futures Testnet.")
+    parser.add_argument("--symbol", required=True, help="Trading pair, for example BTCUSDT")
     parser.add_argument("--side", required=True, help="BUY or SELL")
     parser.add_argument("--order-type", required=True, help="MARKET or LIMIT")
-    parser.add_argument("--quantity", required=True, help="Order quantity, e.g. 0.001")
-    parser.add_argument("--price", help="Required for LIMIT orders")
+    parser.add_argument("--quantity", required=True, help="Order quantity, for example 0.001")
+    parser.add_argument("--price", help="Price for LIMIT orders")
     parser.add_argument(
         "--base-url",
         default=os.getenv("BINANCE_BASE_URL", "https://demo-fapi.binance.com"),
-        help="Binance Futures testnet base URL",
+        help="Binance Futures testnet REST base URL",
     )
-    parser.add_argument(
-        "--api-key",
-        default=os.getenv("BINANCE_API_KEY"),
-        help="Binance API key. Defaults to BINANCE_API_KEY.",
-    )
-    parser.add_argument(
-        "--api-secret",
-        default=os.getenv("BINANCE_API_SECRET"),
-        help="Binance API secret. Defaults to BINANCE_API_SECRET.",
-    )
-    parser.add_argument("--log-file", default="logs/trading_bot.log", help="Path to the log file.")
-    parser.add_argument("--timeout", type=int, default=15, help="HTTP timeout in seconds.")
-    parser.add_argument("--recv-window", type=int, default=5000, help="Binance recvWindow in milliseconds.")
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Skip the exchange and print a local sample response.",
-    )
+    parser.add_argument("--api-key", default=os.getenv("BINANCE_API_KEY"), help="Binance API key")
+    parser.add_argument("--api-secret", default=os.getenv("BINANCE_API_SECRET"), help="Binance API secret")
+    parser.add_argument("--log-file", default="logs/trading_bot.log", help="Log file path")
+    parser.add_argument("--timeout", type=int, default=15, help="HTTP timeout in seconds")
+    parser.add_argument("--recv-window", type=int, default=5000, help="Binance recvWindow in milliseconds")
+    parser.add_argument("--dry-run", action="store_true", help="Skip Binance and use a local sample response")
     parser.add_argument(
         "--exchange-test",
         action="store_true",
-        help="Call Binance test-order endpoint so the exchange validates the request without creating an order.",
+        help="Let Binance validate the order without creating one",
     )
     return parser
 
 
-def build_ticket(args: argparse.Namespace) -> TradeTicket:
-    order_type = clean_order_type(args.order_type)
-    return TradeTicket(
-        symbol=clean_symbol(args.symbol),
-        side=clean_side(args.side),
+def build_order(args: argparse.Namespace) -> OrderDraft:
+    order_type = parse_order_type(args.order_type)
+    return OrderDraft(
+        symbol=parse_symbol(args.symbol),
+        side=parse_side(args.side),
         order_type=order_type,
-        quantity=read_positive_decimal(args.quantity, "Quantity"),
-        price=pick_limit_price(order_type, args.price),
+        quantity=parse_positive_number(args.quantity, "Quantity"),
+        price=parse_price(order_type, args.price),
     )
 
 
-def require_credentials(args: argparse.Namespace) -> None:
+def require_api_keys(args: argparse.Namespace) -> None:
     if args.dry_run:
         return
-    if not args.api_key or not args.api_secret:
-        raise ConfigurationError(
-            "API credentials are required. Use --api-key/--api-secret or set "
-            "BINANCE_API_KEY and BINANCE_API_SECRET."
-        )
+    if args.api_key and args.api_secret:
+        return
+    raise ConfigurationError(
+        "API credentials are required. Use --api-key/--api-secret or set BINANCE_API_KEY and BINANCE_API_SECRET."
+    )
 
 
-def open_client(args: argparse.Namespace, logger) -> FuturesRestClient:
-    return FuturesRestClient(
+def build_gateway(args: argparse.Namespace, logger) -> BinanceFuturesGateway:
+    return BinanceFuturesGateway(
         api_key=args.api_key,
         api_secret=args.api_secret,
         base_url=args.base_url,
@@ -86,83 +72,83 @@ def open_client(args: argparse.Namespace, logger) -> FuturesRestClient:
     )
 
 
-def local_sample(ticket: TradeTicket) -> dict[str, str | int | None]:
-    if ticket.order_type == "MARKET":
+def sample_reply(order: OrderDraft) -> dict[str, str | int]:
+    if order.order_type == "MARKET":
         return {
-            "symbol": ticket.symbol,
-            "side": ticket.side,
-            "type": ticket.order_type,
+            "symbol": order.symbol,
+            "side": order.side,
+            "type": order.order_type,
             "orderId": 123456789,
             "status": "FILLED",
-            "executedQty": str(ticket.quantity),
+            "executedQty": str(order.quantity),
             "avgPrice": "65000.5",
             "cumQuote": "65.0005",
         }
 
     return {
-        "symbol": ticket.symbol,
-        "side": ticket.side,
-        "type": ticket.order_type,
+        "symbol": order.symbol,
+        "side": order.side,
+        "type": order.order_type,
         "orderId": 987654321,
         "status": "NEW",
         "executedQty": "0",
         "avgPrice": "0.0",
-        "price": str(ticket.price),
+        "price": str(order.price),
     }
 
 
-def print_request(ticket: TradeTicket) -> None:
-    print("Order Request Summary")
-    print(json.dumps(ticket.summary(), indent=2))
+def show_json(title: str, payload: dict[str, str]) -> None:
+    print(title)
+    print(json.dumps(payload, indent=2))
 
 
-def print_receipt(receipt: dict[str, str]) -> None:
-    print("\nOrder Response Details")
-    print(json.dumps(receipt, indent=2))
+def run_order(args: argparse.Namespace, logger) -> tuple[dict[str, str], str]:
+    order = build_order(args)
+    require_api_keys(args)
+
+    logger.info("order_summary %s", json.dumps(order.summary(), sort_keys=True))
+    show_json("Order Request Summary", order.summary())
+
+    if args.dry_run:
+        logger.info("run_mode local_sample")
+        reply = sample_reply(order)
+        return format_exchange_reply(reply), "Success: local sample completed."
+
+    gateway = build_gateway(args, logger)
+    test_only = bool(args.exchange_test)
+    logger.info("run_mode %s", "exchange_test" if test_only else "live_order")
+    reply = submit_order(gateway, order, test_only=test_only)
+
+    if test_only:
+        return format_exchange_reply(reply, test_only=True), "Success: Binance accepted the test order parameters. No live order was created."
+    return format_exchange_reply(reply), "Success: order processed."
 
 
 def main() -> int:
-    args = make_parser().parse_args()
-    logger, log_path = configure_logging(args.log_file)
+    args = build_cli().parse_args()
+    logger, log_path = setup_logger(args.log_file)
 
     try:
-        ticket = build_ticket(args)
-        require_credentials(args)
-
-        logger.info("trade_ticket %s", json.dumps(ticket.summary(), sort_keys=True))
-        print_request(ticket)
-
-        if args.dry_run:
-            logger.info("local_dry_run enabled=true")
-            exchange_reply = local_sample(ticket)
-        else:
-            desk = open_client(args, logger)
-            exchange_reply = place_trade(desk, ticket, exchange_test=args.exchange_test)
-
-        receipt = build_receipt(exchange_reply, exchange_test=args.exchange_test)
-        logger.info("trade_receipt %s", json.dumps(receipt, sort_keys=True))
-        print_receipt(receipt)
-
-        if args.exchange_test:
-            print(f"\nSuccess: Binance accepted the test order parameters. No live order was created. Log file: {log_path}")
-        else:
-            print(f"\nSuccess: order processed. Log file: {log_path}")
+        result, message = run_order(args, logger)
+        logger.info("order_result %s", json.dumps(result, sort_keys=True))
+        print()
+        show_json("Order Response Details", result)
+        print(f"\n{message} Log file: {log_path}")
         return 0
-
     except (ValidationError, ConfigurationError) as exc:
-        logger.error("input_problem message=%s", exc)
+        logger.error("input_error message=%s", exc)
         print(f"Failure: {exc}", file=sys.stderr)
         return 2
     except BinanceAPIError as exc:
-        logger.exception("binance_problem status=%s code=%s message=%s", exc.status_code, exc.code, exc)
+        logger.exception("binance_error status=%s code=%s message=%s", exc.status_code, exc.code, exc)
         print(f"Failure: Binance API error ({exc.code}): {exc}", file=sys.stderr)
         return 1
     except NetworkError as exc:
-        logger.exception("network_problem message=%s", exc)
+        logger.exception("network_error message=%s", exc)
         print(f"Failure: {exc}", file=sys.stderr)
         return 1
     except Exception as exc:
-        logger.exception("unexpected_problem message=%s", exc)
+        logger.exception("unexpected_error message=%s", exc)
         print(f"Failure: unexpected error: {exc}", file=sys.stderr)
         return 1
 

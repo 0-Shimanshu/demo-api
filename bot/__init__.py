@@ -1,22 +1,22 @@
 """Trading bot package for Binance Futures Testnet."""
 
-from .client import FuturesRestClient
+from .client import BinanceFuturesGateway
 from .exceptions import (
     BinanceAPIError,
-    BinanceBotError,
     ConfigurationError,
     NetworkError,
+    TradingBotError,
     ValidationError,
 )
-from .orders import TradeTicket, place_trade
+from .orders import OrderDraft, submit_order
 
 __all__ = [
     "BinanceAPIError",
-    "BinanceBotError",
+    "BinanceFuturesGateway",
     "ConfigurationError",
-    "FuturesRestClient",
     "NetworkError",
-    "TradeTicket",
+    "OrderDraft",
+    "TradingBotError",
     "ValidationError",
-    "place_trade",
+    "submit_order",
 ]

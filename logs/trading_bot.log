@@ -1,1 +1,2 @@
 2026-04-15 22:10:30 | ERROR | trading_bot | input_problem message=Price must not be provided for MARKET orders.
+2026-04-15 22:52:02 | ERROR | trading_bot | input_error message=Price should only be sent with LIMIT orders.

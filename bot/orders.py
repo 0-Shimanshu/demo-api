@@ -1,4 +1,4 @@
-"""Order payload and response helpers."""
+"""Order models and response formatting."""
 
 from __future__ import annotations
 
@@ -6,87 +6,82 @@ from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from .client import FuturesRestClient
-from .validators import decimal_text
+from .client import BinanceFuturesGateway
+from .validators import format_number
 
 
 @dataclass(slots=True)
-class TradeTicket:
+class OrderDraft:
     symbol: str
     side: str
     order_type: str
     quantity: Decimal
     price: Decimal | None = None
-    tif: str = "GTC"
+    time_in_force: str = "GTC"
 
-    def to_exchange_fields(self) -> dict[str, str]:
-        fields = {
+    def payload(self) -> dict[str, str]:
+        data = {
             "symbol": self.symbol,
             "side": self.side,
             "type": self.order_type,
-            "quantity": decimal_text(self.quantity),
+            "quantity": format_number(self.quantity),
             "newOrderRespType": "RESULT",
         }
         if self.order_type == "LIMIT" and self.price is not None:
-            fields["price"] = decimal_text(self.price)
-            fields["timeInForce"] = self.tif
-        return fields
+            data["price"] = format_number(self.price)
+            data["timeInForce"] = self.time_in_force
+        return data
 
     def summary(self) -> dict[str, str]:
-        view = {
+        summary = {
             "symbol": self.symbol,
             "side": self.side,
             "order_type": self.order_type,
-            "quantity": decimal_text(self.quantity),
+            "quantity": format_number(self.quantity),
         }
         if self.price is not None:
-            view["price"] = decimal_text(self.price)
-        return view
+            summary["price"] = format_number(self.price)
+        return summary
 
 
-def place_trade(
-    client: FuturesRestClient,
-    ticket: TradeTicket,
+def submit_order(
+    gateway: BinanceFuturesGateway,
+    draft: OrderDraft,
     *,
-    exchange_test: bool = False,
+    test_only: bool = False,
 ) -> dict[str, Any]:
-    if exchange_test:
-        client.dry_check_order(ticket.to_exchange_fields())
-        return {
-            "symbol": ticket.symbol,
-            "status": "TEST_ACCEPTED",
-            "executedQty": "0",
-            "avgPrice": None,
-        }
+    if test_only:
+        gateway.test_order(draft.payload())
+        return {"status": "TEST_ACCEPTED", "executedQty": "0", "avgPrice": None}
 
-    first_reply = client.submit_order(ticket.to_exchange_fields())
-    return fill_in_trade_details(client, ticket, first_reply)
+    response = gateway.place_order(draft.payload())
+    return maybe_refresh_order(gateway, draft, response)
 
 
-def fill_in_trade_details(
-    client: FuturesRestClient,
-    ticket: TradeTicket,
-    first_reply: dict[str, Any],
+def maybe_refresh_order(
+    gateway: BinanceFuturesGateway,
+    draft: OrderDraft,
+    response: dict[str, Any],
 ) -> dict[str, Any]:
-    order_id = first_reply.get("orderId")
+    order_id = response.get("orderId")
     if not order_id:
-        return first_reply
+        return response
 
-    if has_real_value(first_reply.get("avgPrice")) and has_real_value(first_reply.get("executedQty")):
-        return first_reply
+    if _non_zero(response.get("avgPrice")) and _non_zero(response.get("executedQty")):
+        return response
 
     try:
-        latest = client.fetch_order(ticket.symbol, int(order_id))
+        latest = gateway.get_order(draft.symbol, int(order_id))
     except Exception:
-        return first_reply
+        return response
 
-    merged = dict(first_reply)
+    merged = dict(response)
     merged.update(latest)
     return merged
 
 
-def build_receipt(reply: dict[str, Any], *, exchange_test: bool = False) -> dict[str, str]:
-    if exchange_test:
+def format_exchange_reply(reply: dict[str, Any], *, test_only: bool = False) -> dict[str, str]:
+    if test_only:
         return {
             "orderId": "N/A",
             "status": "TEST_ACCEPTED",
@@ -94,37 +89,37 @@ def build_receipt(reply: dict[str, Any], *, exchange_test: bool = False) -> dict
             "avgPrice": "N/A",
         }
 
-    avg_price = reply.get("avgPrice")
-    if not has_real_value(avg_price):
-        avg_price = infer_average_price(reply)
-
     return {
         "orderId": str(reply.get("orderId", "N/A")),
         "status": str(reply.get("status", "N/A")),
         "executedQty": str(reply.get("executedQty", "N/A")),
-        "avgPrice": str(avg_price if avg_price is not None else "N/A"),
+        "avgPrice": _best_avg_price(reply),
     }
 
 
-def infer_average_price(reply: dict[str, Any]) -> str | None:
-    filled = reply.get("executedQty")
-    spent = reply.get("cumQuote")
-    if not (has_real_value(filled) and has_real_value(spent)):
-        return None
+def _best_avg_price(reply: dict[str, Any]) -> str:
+    avg_price = reply.get("avgPrice")
+    if _non_zero(avg_price):
+        return str(avg_price)
+
+    executed_qty = reply.get("executedQty")
+    cum_quote = reply.get("cumQuote")
+    if not (_non_zero(executed_qty) and _non_zero(cum_quote)):
+        return "N/A"
 
     try:
-        filled_amount = Decimal(str(filled))
-        spent_amount = Decimal(str(spent))
+        qty = Decimal(str(executed_qty))
+        quote = Decimal(str(cum_quote))
     except InvalidOperation:
-        return None
+        return "N/A"
 
-    if filled_amount == 0:
-        return None
+    if qty == 0:
+        return "N/A"
 
-    return decimal_text(spent_amount / filled_amount)
+    return format_number(quote / qty)
 
 
-def has_real_value(value: Any) -> bool:
+def _non_zero(value: Any) -> bool:
     if value in (None, ""):
         return False
     try:
